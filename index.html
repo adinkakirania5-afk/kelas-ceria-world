@@ -1,0 +1,494 @@
+
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kelas Ceria - Hand Tracking</title>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+  background: #eef2ff;
+  color: #253047;
+  text-align: center;
+}
+
+.container {
+  max-width: 850px;
+  margin: auto;
+  padding: 20px;
+}
+
+canvas {
+  width: 100%;
+  height: auto;
+  background: #172033;
+  border-radius: 18px;
+  display: block;
+}
+
+video {
+  display: none;
+}
+
+button {
+  background: #6554c0;
+  color: white;
+  border: none;
+  padding: 14px 20px;
+  border-radius: 12px;
+  margin: 6px;
+  font-size: 16px;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.status {
+  background: white;
+  padding: 14px;
+  border-radius: 12px;
+  margin: 12px 0;
+}
+
+.score {
+  font-size: 26px;
+  font-weight: bold;
+  color: #6554c0;
+}
+</style>
+</head>
+
+<body>
+<div class="container">
+
+<h1>🎮 Kelas Ceria World</h1>
+<h2>Hand Tracking Test</h2>
+
+<p>Arahkan telunjuk ke balon,
+lalu cubit ibu jari dan telunjuk.</p>
+
+<div class="score">
+  Skor: <span id="score">0</span>
+</div>
+
+<div class="status" id="status">
+  Kamera belum aktif
+</div>
+
+<video id="video" autoplay playsinline muted></video>
+
+<canvas id="canvas" width="640" height="480"></canvas>
+
+<button id="start">Aktifkan Kamera</button>
+<button id="stop" disabled>Matikan Kamera</button>
+<button id="reset">Reset Skor</button>
+<button id="fullscreen">Fullscreen</button>
+
+</div>
+
+<script type="module">
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const status = document.getElementById("status");
+
+const startBtn = document.getElementById("start");
+const stopBtn = document.getElementById("stop");
+
+let stream = null;
+let detector = null;
+let running = false;
+let animationId = 0;
+let lastTime = -1;
+let score = 0;
+let wasPinching = false;
+let cursor = null;
+
+let balloon = {
+  x: 320,
+  y: 180,
+  radius: 45
+};
+
+const connections = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],
+  [0,17]
+];
+
+async function loadDetector() {
+
+  if (detector) return;
+
+  const base =
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21";
+
+  const {
+    HandLandmarker,
+    FilesetResolver
+  } = await import(base + "/vision_bundle.mjs");
+
+  const vision =
+    await FilesetResolver.forVisionTasks(base + "/wasm");
+
+  detector = await HandLandmarker.createFromOptions(
+    vision,
+    {
+      baseOptions: {
+        modelAssetPath:
+          "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate: "CPU"
+      },
+      runningMode: "VIDEO",
+      numHands: 1,
+      minHandDetectionConfidence: 0.5,
+      minHandPresenceConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    }
+  );
+
+}
+
+async function startCamera() {
+
+  if (running) return;
+
+  startBtn.disabled = true;
+
+  try {
+
+    status.textContent = "Memuat model hand tracking...";
+
+    await loadDetector();
+
+    status.textContent = "Meminta izin kamera...";
+
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        width: { ideal: 640 },
+        height: { ideal: 480 }
+      },
+      audio: false
+    });
+
+    video.srcObject = stream;
+
+    await video.play();
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    moveBalloon();
+
+    running = true;
+    stopBtn.disabled = false;
+    lastTime = -1;
+
+    status.textContent = "Kamera aktif. Tunjukkan tangan!";
+
+    detect();
+
+  } catch (error) {
+
+    stopCamera();
+
+    status.textContent =
+      "Gagal: " + error.name + " - " + error.message;
+
+  }
+
+}
+
+function stopCamera() {
+
+  running = false;
+
+  cancelAnimationFrame(animationId);
+
+  if (stream) {
+    stream.getTracks().forEach(track => track.stop());
+    stream = null;
+  }
+
+  video.srcObject = null;
+
+  cursor = null;
+  wasPinching = false;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+
+  status.textContent = "Kamera dimatikan";
+
+}
+
+function point(landmark) {
+
+  return {
+    x: (1 - landmark.x) * canvas.width,
+    y: landmark.y * canvas.height
+  };
+
+}
+
+function drawBalloon() {
+
+  const {x, y, radius} = balloon;
+
+  const gradient = ctx.createRadialGradient(
+    x - radius * 0.3,
+    y - radius * 0.4,
+    4,
+    x,
+    y,
+    radius
+  );
+
+  gradient.addColorStop(0, "#ffc6d9");
+  gradient.addColorStop(1, "#e83e86");
+
+  ctx.beginPath();
+
+  ctx.ellipse(
+    x, y,
+    radius * 0.8, radius,
+    0, 0, Math.PI * 2
+  );
+
+  ctx.fillStyle = gradient;
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(x, y + radius);
+  ctx.lineTo(x - 8, y + radius + 10);
+  ctx.lineTo(x + 8, y + radius + 10);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(x, y + radius + 10);
+  ctx.lineTo(x, y + radius + 40);
+  ctx.strokeStyle = "white";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+}
+
+function moveBalloon() {
+
+  balloon.radius = Math.min(
+    canvas.width, canvas.height
+  ) * 0.095;
+
+  const margin = balloon.radius + 15;
+
+  balloon.x =
+    margin + Math.random() * (canvas.width - margin * 2);
+
+  balloon.y =
+    margin + Math.random() * (canvas.height - margin * 2);
+
+}
+
+function drawHand(hand) {
+
+  ctx.strokeStyle = "#48ff97";
+  ctx.lineWidth = 3;
+
+  for (const [a, b] of connections) {
+
+    const p = point(hand[a]);
+    const q = point(hand[b]);
+
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.lineTo(q.x, q.y);
+    ctx.stroke();
+
+  }
+
+  for (const landmark of hand) {
+
+    const p = point(landmark);
+
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffff55";
+    ctx.fill();
+
+  }
+
+}
+
+function detect() {
+
+  if (!running) return;
+
+  try {
+
+    ctx.save();
+    ctx.translate(canvas.width, 0);
+    ctx.scale(-1, 1);
+
+    ctx.drawImage(
+      video, 0, 0,
+      canvas.width, canvas.height
+    );
+
+    ctx.restore();
+
+    drawBalloon();
+
+    if (video.currentTime !== lastTime) {
+
+      lastTime = video.currentTime;
+
+      const result = detector.detectForVideo(
+        video,
+        performance.now()
+      );
+
+      if (result.landmarks.length > 0) {
+
+        const hand = result.landmarks[0];
+
+        drawHand(hand);
+
+        const index = point(hand[8]);
+        const thumb = point(hand[4]);
+        const wrist = point(hand[0]);
+        const palm = point(hand[9]);
+
+        const palmSize = Math.max(
+          1,
+          Math.hypot(
+            wrist.x - palm.x,
+            wrist.y - palm.y
+          )
+        );
+
+        const pinchRatio = Math.hypot(
+          index.x - thumb.x,
+          index.y - thumb.y
+        ) / palmSize;
+
+        const pinching = wasPinching
+          ? pinchRatio < 0.48
+          : pinchRatio < 0.35;
+
+        if (!cursor) cursor = index;
+
+        cursor.x += (index.x - cursor.x) * 0.45;
+        cursor.y += (index.y - cursor.y) * 0.45;
+
+        ctx.beginPath();
+
+        ctx.arc(
+          cursor.x, cursor.y,
+          13, 0, Math.PI * 2
+        );
+
+        ctx.strokeStyle =
+          pinching ? "#ffdf00" : "#ffffff";
+
+        ctx.lineWidth = 4;
+        ctx.stroke();
+
+        const distance = Math.hypot(
+          cursor.x - balloon.x,
+          cursor.y - balloon.y
+        );
+
+        if (
+          pinching &&
+          !wasPinching &&
+          distance < balloon.radius
+        ) {
+
+          score += 10;
+
+          document.getElementById("score").textContent =
+            score;
+
+          moveBalloon();
+
+        }
+
+        wasPinching = pinching;
+
+        status.textContent = pinching
+          ? "Gestur cubit terdeteksi!"
+          : "Tangan terdeteksi — 21 landmark";
+
+      } else {
+
+        cursor = null;
+
+        status.textContent =
+          "Tunjukkan tangan ke kamera";
+
+      }
+
+    }
+
+    animationId = requestAnimationFrame(detect);
+
+  } catch (error) {
+
+    stopCamera();
+
+    status.textContent =
+      "Tracking gagal: " + error.message;
+
+  }
+
+}
+
+startBtn.onclick = startCamera;
+stopBtn.onclick = stopCamera;
+
+document.getElementById("reset").onclick = () => {
+
+  score = 0;
+
+  document.getElementById("score").textContent = score;
+
+  moveBalloon();
+
+};
+
+document.getElementById("fullscreen").onclick = async () => {
+
+  try {
+
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+    } else {
+      await document.documentElement.requestFullscreen();
+    }
+
+  } catch (error) {
+    status.textContent = "Fullscreen tidak tersedia";
+  }
+
+};
+
+window.addEventListener("pagehide", stopCamera);
+
+</script>
+</body>
+</html>
